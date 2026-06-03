@@ -20,6 +20,7 @@ CSV = {
     "locations":    str(DATA_DIR / "Pokemon_Locations.csv"),
     "type_attrs":   str(DATA_DIR / "Types_Attributes.csv"),
     "type_eff":     str(DATA_DIR / "Type_effectiveness.csv"),
+    "pokedex":      str(DATA_DIR / "pokedex_data.csv"),
 }
 
 def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
@@ -34,6 +35,7 @@ def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
     con.execute("DROP TABLE IF EXISTS raw_locations CASCADE")
     con.execute("DROP TABLE IF EXISTS raw_type_attrs CASCADE")
     con.execute("DROP TABLE IF EXISTS raw_type_eff  CASCADE")
+    con.execute("DROP TABLE IF EXISTS raw_pokedex   CASCADE")
 
     con.execute(f"""
         CREATE TABLE raw_pokemon AS
@@ -54,6 +56,10 @@ def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
     con.execute(f"""
         CREATE TABLE raw_type_eff AS
         SELECT * FROM read_csv_auto('{CSV["type_eff"]}', header=true)
+    """)
+    con.execute(f"""
+        CREATE TABLE raw_pokedex AS
+        SELECT * FROM read_csv_auto('{CSV["pokedex"]}', header=true)
     """)
 
     # ── Semantic layer views ──────────────────────────────────────────────────
@@ -91,6 +97,46 @@ def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
     con.execute("""
         CREATE VIEW pokemon_base AS
         SELECT * FROM pokemon_full WHERE IsForm = false
+    """)
+
+    # VIEW: pokemon_full_dex
+    # pokemon_base enriched with visual and Pokedex metadata from raw_pokedex.
+    # Used by the kid-friendly Visual Pokedex page.
+    con.execute("DROP VIEW IF EXISTS pokemon_full_dex")
+    con.execute("""
+        CREATE VIEW pokemon_full_dex AS
+        SELECT
+            p.Number,
+            p.Name,
+            p.Type1,
+            p.Type2,
+            p.HP,
+            p.Attack,
+            p.Defense,
+            p.SpAtk,
+            p.SpDef,
+            p.Speed,
+            p.HP + p.Attack + p.Defense + p.SpAtk + p.SpDef + p.Speed AS TotalStats,
+            p.Generation,
+            p.Legendary,
+            d.HeightM,
+            d.WeightKg,
+            d.BaseExperience,
+            d.ArtworkURL,
+            d.AnimatedGifURL,
+            d.CaptureRate,
+            d.BaseHappiness,
+            d.GenderRate,
+            d.Genus,
+            d.FlavorText,
+            d.Color,
+            d.Shape,
+            d.Habitat,
+            d.EggGroup1,
+            d.EggGroup2,
+            d.GrowthRate
+        FROM pokemon_base p
+        LEFT JOIN raw_pokedex d ON d.Number = p.Number
     """)
 
     # VIEW: pokemon_with_abilities
