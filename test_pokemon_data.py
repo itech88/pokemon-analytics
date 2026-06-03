@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""
+test_pokemon_data.py
+Full unit tests validating all 6 CSVs against PokeAPI cached data.
+
+Tests load from .api_cache/ — no network calls required.
+Run: python3 test_pokemon_data.py -v
+"""
+import json
+import sys
+import unittest
+from collections import defaultdict
+from pathlib import Path
+
+import pandas as pd
+
+# ── Paths & constants ─────────────────────────────────────────────────────────
+
+DATA_DIR  = Path(__file__).parent
+CACHE_DIR = DATA_DIR / ".api_cache"
+BASE_URL  = "https://pokeapi.co/api/v2"
+
+VALID_TYPES = {
+    "Normal", "Fire", "Water", "Electric", "Grass", "Ice",
+    "Fighting", "Poison", "Ground", "Flying", "Psychic", "Bug",
+    "Rock", "Ghost", "Dragon", "Dark", "Steel", "Fairy",
+}
+
+VALID_REGIONS = {
+    "Kanto", "Johto", "Hoenn", "Sinnoh", "Unova",
+    "Kalos", "Alola", "Galar", "Paldea", "Hisui", "Orre", "Unknown",
+}
+
+GENERATION_MAP = {
+    "generation-i": 1,   "generation-ii": 2,  "generation-iii": 3,
+    "generation-iv": 4,  "generation-v": 5,   "generation-vi": 6,
+    "generation-vii": 7, "generation-viii": 8, "generation-ix": 9,
+}
+
+STAT_MAP = {
+    "hp": "HP", "attack": "Attack", "defense": "Defense",
+    "special-attack": "SpAtk", "special-defense": "SpDef", "speed": "Speed",
+}
+
+VALID_MULTIPLIERS = {0.0, 0.5, 2.0}
+
+# Pokemon that must appear in Locations (common wild encounters)
+MUST_HAVE_ENCOUNTERS = {
+    16: "Pidgey", 19: "Rattata", 41: "Zubat",
+    52: "Meowth", 129: "Magikarp", 74: "Geodude",
+}
+
+# Known legendary/mythical numbers that should NOT have is_legendary=False
+KNOWN_LEGENDARIES = {
+    144, 145, 146, 150, 151,  # Gen 1
+    243, 244, 245, 249, 250, 251,  # Gen 2
+    377, 378, 379, 380, 381, 382, 383, 384, 385, 386,  # Gen 3
+    480, 481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493,  # Gen 4
+}
+
+# Known type matchups to spot-check (attacking, defending, multiplier)
+KNOWN_MATCHUPS = [
+    ("Fire",     "Grass",    2.0),
+    ("Fire",     "Water",    0.5),
+    ("Fire",     "Fire",     0.5),
+    ("Water",    "Fire",     2.0),
+    ("Electric", "Ground",   0.0),
+    ("Normal",   "Ghost",    0.0),
+    ("Ground",   "Electric", 2.0),
+    ("Dragon",   "Fairy",    0.0),
+    ("Fighting", "Normal",   2.0),
+    ("Steel",    "Fairy",    2.0),
+]
+
+# ── Cache helpers (pure file I/O, no HTTP) ────────────────────────────────────
+
+def _cache_path(url: str) -> Path:
+    key = url.replace(BASE_URL, "").strip("/").replace("/", "__")
+    key = key.replace("?", "__").replace("&", "_").replace("=", "-")
+    return CACHE_DIR / f"{key}.json"
+
+def _load(url: str):
+    """Load a URL's cached response, or None if not cached."""
+    p = _cache_path(url)
+    if p.exists():
+        return json.loads(p.read_text())
+    return None
+
+# ── Name reconstruction (mirrors fetch_pokemon_data.py exactly) ───────────────
+
+SPECIAL_DISPLAY = {
+    "nidoran-f": "Nidoran♀", "nidoran-m": "Nidoran♂",
+    "ho-oh": "Ho-Oh", "porygon-z": "Porygon-Z",
+    "type-null": "Type: Null", "mr-mime": "Mr. Mime",
+    "mr-rime": "Mr. Rime", "mime-jr": "Mime Jr.",
+}
+
+HYPHENATED_BASE_NAMES = {
+    "nidoran-f", "nidoran-m", "ho-oh", "porygon-z", "type-null",
+    "mr-mime", "mr-mime-galar", "mr-rime", "mime-jr", "hakamo-o",
+    "jangmo-o", "kommo-o", "tapu-koko", "tapu-lele", "tapu-bulu",
+    "tapu-fini", "great-tusk", "scream-tail", "brute-bonnet",
+    "flutter-mane", "slither-wing", "sandy-shocks", "iron-treads",
+    "iron-bundle", "iron-hands", "iron-jugulis", "iron-moth",
+    "iron-thorns", "roaring-moon", "iron-valiant", "walking-wake",
+    "iron-leaves", "gouging-fire", "raging-bolt", "iron-boulder",
+    "iron-crown", "chi-yu", "chien-pao", "ting-lu", "wo-chien",
+}
+
+def _eng_species_name(species: dict) -> str:
+    return next(
+        (n["name"] for n in species.get("names", []) if n["language"]["name"] == "en"),
+        species.get("name", "").title(),
+    )
+
+def _display_name(api_name: str, species_eng: str, is_default: bool) -> str:
+    if is_default:
+        return species_eng
+    if api_name in SPECIAL_DISPLAY:
+        return SPECIAL_DISPLAY[api_name]
+    slug = (
+        species_eng.lower().replace(" ", "-").replace(".", "")
+        .replace("'", "").replace("é", "e").replace("♀", "f")
+        .replace("♂", "m").replace(":", "")
+    )
+    if api_name.startswith(slug + "-"):
+        variant = api_name[len(slug) + 1:]
+        return f"{species_eng} ({' '.join(p.title() for p in variant.split('-'))})"
+    for base in sorted(HYPHENATED_BASE_NAMES, key=len, reverse=True):
+        if api_name == base:
+            return SPECIAL_DISPLAY.get(base, base.replace("-", " ").title())
+        if api_name.startswith(base + "-"):
+            bd = SPECIAL_DISPLAY.get(base, base.replace("-", " ").title())
+            variant = api_name[len(base) + 1:]
+            return f"{bd} ({' '.join(p.title() for p in variant.split('-'))})"
+    return api_name.replace("-", " ").title()
+
+# ── Build full API lookup from disk cache ─────────────────────────────────────
+
+_API_LOOKUP: dict | None = None   # (species_id, display_name) → expected values
+
+def _build_lookup() -> dict:
+    listing = _load(f"{BASE_URL}/pokemon?limit=10000")
+    if not listing:
+        raise RuntimeError("Master listing not in cache — run fetch_pokemon_data.py first")
+
+    lookup = {}
+    for entry in listing["results"]:
+        poke = _load(entry["url"])
+        if not poke:
+            continue
+
+        species_url = poke["species"]["url"]
+        species_id  = int(species_url.rstrip("/").split("/")[-1])
+        species     = _load(species_url)
+        if not species:
+            continue
+
+        stats = {
+            STAT_MAP[s["stat"]["name"]]: s["base_stat"]
+            for s in poke["stats"] if s["stat"]["name"] in STAT_MAP
+        }
+        sorted_types = sorted(poke["types"], key=lambda t: t["slot"])
+        type1 = sorted_types[0]["type"]["name"].title() if sorted_types else ""
+        type2 = sorted_types[1]["type"]["name"].title() if len(sorted_types) > 1 else ""
+
+        gen_name   = species.get("generation", {}).get("name", "generation-i")
+        generation = GENERATION_MAP.get(gen_name, 1)
+        legendary  = species.get("is_legendary", False) or species.get("is_mythical", False)
+
+        species_eng = _eng_species_name(species)
+        is_default  = poke.get("is_default", True)
+        display     = _display_name(poke["name"], species_eng, is_default)
+
+        abilities = [
+            {"name": a["ability"]["name"].replace("-", " ").title(), "is_hidden": a["is_hidden"]}
+            for a in poke.get("abilities", [])
+        ]
+
+        enc_url = poke.get("location_area_encounters", "")
+        enc_raw = _load(enc_url) if enc_url else []
+        enc_area_count = len(enc_raw) if enc_raw else 0
+
+        lookup[(species_id, display)] = {
+            "api_name":       poke["name"],
+            "species_id":     species_id,
+            "display_name":   display,
+            "Type1": type1, "Type2": type2,
+            "Generation": generation,
+            "Legendary": legendary,
+            "abilities": abilities,
+            "enc_area_count": enc_area_count,
+            **stats,
+        }
+    return lookup
+
+def get_api_lookup() -> dict:
+    global _API_LOOKUP
+    if _API_LOOKUP is None:
+        print("\n  [setup] Building API lookup from cache...", end=" ", flush=True)
+        _API_LOOKUP = _build_lookup()
+        print(f"{len(_API_LOOKUP)} entries loaded.", flush=True)
+    return _API_LOOKUP
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TestPokemonData — pokemon_data.csv
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestPokemonData(unittest.TestCase):
+    """Validates pokemon_data.csv structure and content against PokeAPI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.df  = pd.read_csv(DATA_DIR / "pokemon_data.csv")
+        cls.api = get_api_lookup()
+
+    # ── Structure ─────────────────────────────────────────────────────────────
+
+    def test_01_required_columns_present(self):
+        expected = {
+            "Number", "Name", "Type1", "Type2",
+            "HP", "Attack", "Defense", "SpAtk", "SpDef", "Speed",
+            "Generation", "Legendary",
+        }
+        missing = expected - set(self.df.columns)
+        self.assertFalse(missing, f"Missing columns: {missing}")
+
+    def test_02_row_count_at_least_1025_species(self):
+        self.assertGreaterEqual(len(self.df), 1025,
+            f"Expected ≥1025 rows (one per species minimum), got {len(self.df)}")
+
+    def test_03_no_nulls_in_required_fields(self):
+        required = ["Number", "Name", "Type1", "HP", "Attack",
+                    "Defense", "SpAtk", "SpDef", "Speed", "Generation", "Legendary"]
+        failures = []
+        for col in required:
+            n = int(self.df[col].isna().sum())
+            if n:
+                failures.append(f"  '{col}' → {n} null(s)")
+        self.assertFalse(failures, "Null values found:\n" + "\n".join(failures))
+
+    def test_04_no_duplicate_rows(self):
+        dups = self.df.duplicated(subset=["Number", "Name"]).sum()
+        self.assertEqual(dups, 0, f"{dups} duplicate (Number, Name) pairs found")
+
+    def test_05_all_species_1_to_1025_present(self):
+        present = set(self.df["Number"].unique())
+        missing = [i for i in range(1, 1026) if i not in present]
+        self.assertEqual(missing, [],
+            f"{len(missing)} Pokédex numbers missing: {missing[:20]}{'…' if len(missing) > 20 else ''}")
+
+    # ── Field value ranges ────────────────────────────────────────────────────
+
+    def test_06_type1_all_valid(self):
+        bad = self.df[~self.df["Type1"].isin(VALID_TYPES)]["Type1"].unique()
+        self.assertEqual(len(bad), 0, f"Invalid Type1 values: {list(bad)}")
+
+    def test_07_type2_all_valid_or_empty(self):
+        t2 = self.df["Type2"].dropna()
+        t2 = t2[t2.str.strip() != ""]
+        bad = t2[~t2.isin(VALID_TYPES)].unique()
+        self.assertEqual(len(bad), 0, f"Invalid Type2 values: {list(bad)}")
+
+    def test_08_generation_in_range_1_to_9(self):
+        bad = self.df[~self.df["Generation"].isin(range(1, 10))]
+        self.assertEqual(len(bad), 0,
+            f"{len(bad)} rows with Generation outside 1-9:\n{bad[['Number','Name','Generation']].head(5).to_string()}")
+
+    def test_09_legendary_is_boolean(self):
+        bad = self.df[~self.df["Legendary"].isin([True, False])]
+        self.assertEqual(len(bad), 0,
+            f"Non-boolean Legendary values: {self.df['Legendary'].unique()}")
+
+    def test_10_all_stats_positive(self):
+        failures = []
+        for col in ["HP", "Attack", "Defense", "SpAtk", "SpDef", "Speed"]:
+            bad = self.df[self.df[col] <= 0]
+            if len(bad):
+                failures.append(f"  '{col}' → {len(bad)} rows ≤ 0")
+        self.assertFalse(failures, "Non-positive stat values:\n" + "\n".join(failures))
+
+    def test_11_number_is_positive_integer(self):
+        bad = self.df[self.df["Number"] < 1]
+        self.assertEqual(len(bad), 0, f"{len(bad)} rows with Number < 1")
+
+    # ── Content vs PokeAPI cache ──────────────────────────────────────────────
+
+    def _iter_matched(self):
+        """Yield (csv_row, api_entry) for rows that match the API lookup."""
+        for _, row in self.df.iterrows():
+            key = (int(row["Number"]), str(row["Name"]))
+            entry = self.api.get(key)
+            if entry:
+                yield row, entry
+
+    def test_12_match_rate_above_95_pct(self):
+        """Verify name reconstruction matches ≥95% of CSV rows back to API."""
+        matched = sum(1 for _ in self._iter_matched())
+        total   = len(self.df)
+        rate    = matched / total
+        self.assertGreaterEqual(rate, 0.95,
+            f"Only {rate:.1%} of CSV rows matched API lookup ({matched}/{total}). "
+            "Name formatting may have diverged.")
+
+    def test_13_stats_match_api(self):
+        """Every matched Pokemon's six base stats must equal API cache."""
+        failures = []
+        for row, entry in self._iter_matched():
+            for stat in ["HP", "Attack", "Defense", "SpAtk", "SpDef", "Speed"]:
+                csv_val = int(row[stat])
+                api_val = entry.get(stat)
+                if api_val is not None and csv_val != api_val:
+                    failures.append(
+                        f"  #{int(row['Number'])} {row['Name']} — {stat}: "
+                        f"CSV={csv_val} API={api_val}"
+                    )
+        self.assertFalse(failures,
+            f"{len(failures)} stat mismatch(es):\n" + "\n".join(failures[:25]))
+
+    def test_14_types_match_api(self):
+        """Type1 and Type2 must match API for every matched Pokemon."""
+        failures = []
+        for row, entry in self._iter_matched():
+            csv_t1 = str(row["Type1"])
+            csv_t2 = str(row["Type2"]) if pd.notna(row["Type2"]) else ""
+            if csv_t1 != entry["Type1"]:
+                failures.append(
+                    f"  #{int(row['Number'])} {row['Name']} — Type1: CSV={csv_t1!r} API={entry['Type1']!r}")
+            if csv_t2 != entry["Type2"]:
+                failures.append(
+                    f"  #{int(row['Number'])} {row['Name']} — Type2: CSV={csv_t2!r} API={entry['Type2']!r}")
+        self.assertFalse(failures,
+            f"{len(failures)} type mismatch(es):\n" + "\n".join(failures[:25]))
+
+    def test_15_generation_matches_api(self):
+        """Generation must match cached species endpoint for every matched Pokemon."""
+        failures = []
+        for row, entry in self._iter_matched():
+            if int(row["Generation"]) != entry["Generation"]:
+                failures.append(
+                    f"  #{int(row['Number'])} {row['Name']} — "
+                    f"CSV={int(row['Generation'])} API={entry['Generation']}")
+        self.assertFalse(failures,
+            f"{len(failures)} generation mismatch(es):\n" + "\n".join(failures[:25]))
+
+    def test_16_legendary_matches_api(self):
+        """Legendary must match is_legendary OR is_mythical from species endpoint."""
+        failures = []
+        for row, entry in self._iter_matched():
+            if bool(row["Legendary"]) != entry["Legendary"]:
+                failures.append(
+                    f"  #{int(row['Number'])} {row['Name']} — "
+                    f"CSV={row['Legendary']} API={entry['Legendary']}")
+        self.assertFalse(failures,
+            f"{len(failures)} legendary mismatch(es):\n" + "\n".join(failures[:25]))
+
+    def test_17_known_legendaries_flagged(self):
+        """Spot-check: well-known legendaries must have Legendary=True."""
+        failures = []
+        for num in KNOWN_LEGENDARIES:
+            rows = self.df[(self.df["Number"] == num) & (self.df["Legendary"] == False)]
+            for _, row in rows.iterrows():
+                if row.get("Name", "").endswith(("(Mega)", "(Mega X)", "(Mega Y)")):
+                    continue  # Mega Mewtwo rows can share Legendary from base
+                failures.append(f"  #{num} {row['Name']} → Legendary=False")
+        self.assertFalse(failures,
+            f"Known legendaries flagged FALSE:\n" + "\n".join(failures[:20]))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TestAbilities — Pokemon_Abilities.csv
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestAbilities(unittest.TestCase):
+    """Validates Pokemon_Abilities.csv against PokeAPI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.df      = pd.read_csv(DATA_DIR / "Pokemon_Abilities.csv")
+        cls.pokemon = pd.read_csv(DATA_DIR / "pokemon_data.csv")
+        cls.api     = get_api_lookup()
+        cls.valid_numbers = set(cls.pokemon["Number"].unique())
+
+    def test_01_required_columns_present(self):
+        expected = {"Number", "AbilityName", "IsHidden"}
+        missing = expected - set(self.df.columns)
+        self.assertFalse(missing, f"Missing columns: {missing}")
+
+    def test_02_no_nulls(self):
+        failures = []
+        for col in ["Number", "AbilityName", "IsHidden"]:
+            n = int(self.df[col].isna().sum())
+            if n:
+                failures.append(f"  '{col}' → {n} null(s)")
+        self.assertFalse(failures, "Null values:\n" + "\n".join(failures))
+
+    def test_03_all_numbers_exist_in_pokemon_data(self):
+        bad = set(self.df["Number"].unique()) - self.valid_numbers
+        self.assertFalse(bad,
+            f"{len(bad)} Number(s) in Abilities not in pokemon_data: {sorted(bad)[:20]}")
+
+    def test_04_no_exact_duplicate_ability_rows(self):
+        # Exact (Number, AbilityName, IsHidden) duplicates are bugs.
+        # Having the same ability with IsHidden=True AND IsHidden=False for the same
+        # species is valid — it means the ability is regular on one form, hidden on another.
+        dups = self.df.duplicated(subset=["Number", "AbilityName", "IsHidden"]).sum()
+        self.assertEqual(dups, 0, f"{dups} exact duplicate (Number, AbilityName, IsHidden) rows")
+
+    def test_05_ishidden_is_boolean(self):
+        bad = self.df[~self.df["IsHidden"].isin([True, False])]
+        self.assertEqual(len(bad), 0,
+            f"Non-boolean IsHidden values: {self.df['IsHidden'].unique()}")
+
+    def test_06_row_count_reasonable(self):
+        # At minimum one ability per species (1025), typically 2-3
+        self.assertGreaterEqual(len(self.df), 1025,
+            f"Too few ability rows: {len(self.df)}")
+
+    def test_07_abilities_match_api(self):
+        """
+        For each API pokemon entry, every ability it lists must appear
+        in the CSV under that species' Number.
+        """
+        # Build CSV lookup: species_id → set of (AbilityName, IsHidden)
+        csv_ab: dict[int, set] = defaultdict(set)
+        for _, row in self.df.iterrows():
+            csv_ab[int(row["Number"])].add((str(row["AbilityName"]), bool(row["IsHidden"])))
+
+        failures = []
+        checked  = 0
+        for entry in self.api.values():
+            sid          = entry["species_id"]
+            api_abilities = {(a["name"], a["is_hidden"]) for a in entry["abilities"]}
+            missing      = api_abilities - csv_ab.get(sid, set())
+            if missing:
+                failures.append(
+                    f"  #{sid} {entry['display_name']} — missing: {missing}")
+            checked += 1
+
+        self.assertFalse(failures,
+            f"{len(failures)}/{checked} Pokemon missing abilities in CSV:\n"
+            + "\n".join(failures[:25]))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TestLocations — Pokemon_Locations.csv
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestLocations(unittest.TestCase):
+    """Validates Pokemon_Locations.csv against PokeAPI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.df      = pd.read_csv(DATA_DIR / "Pokemon_Locations.csv")
+        cls.pokemon = pd.read_csv(DATA_DIR / "pokemon_data.csv")
+        cls.api     = get_api_lookup()
+        cls.valid_numbers = set(cls.pokemon["Number"].unique())
+
+    def test_01_required_columns_present(self):
+        expected = {"Number", "Region", "AreaName", "EncounterRate"}
+        missing = expected - set(self.df.columns)
+        self.assertFalse(missing, f"Missing columns: {missing}")
+
+    def test_02_no_nulls(self):
+        failures = []
+        for col in ["Number", "Region", "AreaName", "EncounterRate"]:
+            n = int(self.df[col].isna().sum())
+            if n:
+                failures.append(f"  '{col}' → {n} null(s)")
+        self.assertFalse(failures, "Null values:\n" + "\n".join(failures))
+
+    def test_03_all_numbers_exist_in_pokemon_data(self):
+        bad = set(self.df["Number"].unique()) - self.valid_numbers
+        self.assertFalse(bad,
+            f"{len(bad)} Number(s) not in pokemon_data: {sorted(bad)[:20]}")
+
+    def test_04_all_regions_valid(self):
+        bad = set(self.df["Region"].unique()) - VALID_REGIONS
+        self.assertFalse(bad, f"Unrecognised regions: {bad}")
+
+    def test_05_encounter_rate_in_range_1_to_100(self):
+        bad = self.df[(self.df["EncounterRate"] < 1) | (self.df["EncounterRate"] > 100)]
+        self.assertEqual(len(bad), 0,
+            f"{len(bad)} EncounterRate values outside 1-100:\n"
+            + bad[["Number", "AreaName", "EncounterRate"]].head(5).to_string())
+
+    def test_06_no_duplicate_encounters(self):
+        dups = self.df.duplicated(subset=["Number", "Region", "AreaName"]).sum()
+        self.assertEqual(dups, 0,
+            f"{dups} duplicate (Number, Region, AreaName) combinations")
+
+    def test_07_no_numeric_only_area_names(self):
+        """Area names must be human-readable strings, not raw numeric IDs."""
+        bad = self.df[self.df["AreaName"].str.match(r"^\d+$", na=False)]
+        self.assertEqual(len(bad), 0,
+            f"{len(bad)} rows have numeric-only AreaName:\n"
+            + bad[["Number", "AreaName"]].head(5).to_string())
+
+    def test_08_known_wild_pokemon_present(self):
+        present = set(self.df["Number"].unique())
+        missing = {n: name for n, name in MUST_HAVE_ENCOUNTERS.items() if n not in present}
+        self.assertFalse(missing,
+            f"Common wild Pokemon missing from Locations: {missing}")
+
+    def test_09_encounter_counts_match_api(self):
+        """
+        For a sample of Pokemon, CSV encounter area count must match API.
+        Checks 20 Pokemon across all generations.
+        """
+        SAMPLE_IDS = [1, 4, 7, 16, 25, 41, 63, 74, 129, 133,
+                      152, 179, 204, 261, 396, 431, 506, 529, 708, 840]
+        failures = []
+        for sid in SAMPLE_IDS:
+            api_enc_url = f"{BASE_URL}/pokemon/{sid}/encounters"
+            api_encs = _load(api_enc_url)
+            if api_encs is None:
+                continue
+            api_count = len(api_encs)
+            csv_count = int((self.df["Number"] == sid).sum())
+            # API may have multiple versions per area; CSV deduplicates by area name.
+            # We only check directionality: both zero OR both non-zero.
+            if (api_count == 0) != (csv_count == 0):
+                failures.append(
+                    f"  #{sid} — API has {api_count} encounter areas, "
+                    f"CSV has {csv_count} rows")
+        self.assertFalse(failures,
+            f"Encounter count mismatch(es):\n" + "\n".join(failures))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TestTypeEffectiveness — Type_effectiveness.csv
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestTypeEffectiveness(unittest.TestCase):
+    """Validates Type_effectiveness.csv (normalized table) against PokeAPI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.df = pd.read_csv(DATA_DIR / "Type_effectiveness.csv")
+        # Build a (attacker, defender) → multiplier dict for fast lookup
+        cls.eff = {
+            (row["AttackingType"], row["DefendingType"]): float(row["Multiplier"])
+            for _, row in cls.df.iterrows()
+        }
+
+    def test_01_required_columns_present(self):
+        expected = {"AttackingType", "DefendingType", "Multiplier"}
+        missing = expected - set(self.df.columns)
+        self.assertFalse(missing, f"Missing columns: {missing}")
+
+    def test_02_all_18_types_as_attacker(self):
+        present = set(self.df["AttackingType"].unique())
+        missing = VALID_TYPES - present
+        self.assertFalse(missing, f"Types absent as AttackingType: {missing}")
+
+    def test_03_all_18_types_as_defender(self):
+        present = set(self.df["DefendingType"].unique())
+        missing = VALID_TYPES - present
+        self.assertFalse(missing, f"Types absent as DefendingType: {missing}")
+
+    def test_04_multipliers_only_valid_values(self):
+        bad = set(self.df["Multiplier"].unique()) - VALID_MULTIPLIERS
+        self.assertFalse(bad,
+            f"Unexpected multiplier values (allowed: 0.0, 0.5, 2.0): {bad}")
+
+    def test_05_no_duplicate_pairs(self):
+        dups = self.df.duplicated(subset=["AttackingType", "DefendingType"]).sum()
+        self.assertEqual(dups, 0,
+            f"{dups} duplicate (AttackingType, DefendingType) pairs")
+
+    def test_06_known_matchups_correct(self):
+        """Spot-check well-known type interactions."""
+        failures = []
+        for atk, dfn, expected_mult in KNOWN_MATCHUPS:
+            got = self.eff.get((atk, dfn))
+            if got is None:
+                failures.append(f"  {atk} vs {dfn}: missing (expected {expected_mult})")
+            elif abs(got - expected_mult) > 0.001:
+                failures.append(f"  {atk} vs {dfn}: CSV={got} expected={expected_mult}")
+        self.assertFalse(failures, "Known matchup errors:\n" + "\n".join(failures))
+
+    def test_07_all_relationships_match_api(self):
+        """
+        Every row's multiplier must match the PokeAPI type damage relations.
+        Also checks for rows present in CSV but not in API (false positives).
+        """
+        failures = []
+
+        for type_name in [t.lower() for t in VALID_TYPES]:
+            data = _load(f"{BASE_URL}/type/{type_name}")
+            if not data:
+                continue
+            dr   = data["damage_relations"]
+            tn   = type_name.title()
+
+            # Build API expected pairs
+            api_pairs: dict[tuple, float] = {}
+            for t in dr["double_damage_to"]:
+                api_pairs[(tn, t["name"].title())] = 2.0
+            for t in dr["half_damage_to"]:
+                api_pairs[(tn, t["name"].title())] = 0.5
+            for t in dr["no_damage_to"]:
+                api_pairs[(tn, t["name"].title())] = 0.0
+
+            # Check every API pair exists in CSV with correct value
+            for pair, exp_mult in api_pairs.items():
+                got = self.eff.get(pair)
+                if got is None:
+                    failures.append(f"  Missing: {pair[0]} vs {pair[1]} = {exp_mult}")
+                elif abs(got - exp_mult) > 0.001:
+                    failures.append(
+                        f"  {pair[0]} vs {pair[1]}: CSV={got} API={exp_mult}")
+
+            # Check no CSV rows for this attacker that the API doesn't have
+            csv_pairs_for_type = {p: m for p, m in self.eff.items() if p[0] == tn}
+            for pair, csv_mult in csv_pairs_for_type.items():
+                if pair not in api_pairs:
+                    failures.append(
+                        f"  Extra row: {pair[0]} vs {pair[1]} = {csv_mult} "
+                        "(API has no non-1.0 relation here)")
+
+        self.assertFalse(failures,
+            f"{len(failures)} type effectiveness error(s):\n"
+            + "\n".join(failures[:30]))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# TestTypesAttributes — Types_Attributes.csv & Type_weakness.csv
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestTypesAttributes(unittest.TestCase):
+    """Validates Types_Attributes.csv and Type_weakness.csv against PokeAPI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.attrs   = pd.read_csv(DATA_DIR / "Types_Attributes.csv")
+        cls.weakness = pd.read_csv(DATA_DIR / "Type_weakness.csv")
+
+    def test_01_attrs_columns_present(self):
+        expected = {"TypeName", "StrongAgainst", "WeakAgainst", "ResistantTo", "ImmuneFrom"}
+        missing  = expected - set(self.attrs.columns)
+        self.assertFalse(missing, f"Types_Attributes.csv missing columns: {missing}")
+
+    def test_02_weakness_columns_present(self):
+        expected = {"TypeName", "StrongAgainst", "WeakAgainst", "ResistantTo", "ImmuneFrom"}
+        missing  = expected - set(self.weakness.columns)
+        self.assertFalse(missing, f"Type_weakness.csv missing columns: {missing}")
+
+    def test_03_exactly_18_types_in_attrs(self):
+        self.assertEqual(len(self.attrs), 18,
+            f"Types_Attributes.csv has {len(self.attrs)} rows, expected 18")
+
+    def test_04_all_18_valid_types_present(self):
+        present = set(self.attrs["TypeName"].unique())
+        missing = VALID_TYPES - present
+        extra   = present - VALID_TYPES
+        self.assertFalse(missing or extra,
+            f"Missing types: {missing}  |  Unknown types: {extra}")
+
+    def test_05_attrs_and_weakness_identical(self):
+        """Both files are generated from the same source and must be identical."""
+        self.assertTrue(
+            self.attrs.reset_index(drop=True).equals(
+                self.weakness.reset_index(drop=True)),
+            "Types_Attributes.csv and Type_weakness.csv differ")
+
+    def _parse_cell(self, val) -> set:
+        if pd.isna(val) or str(val).strip() in ("", "nan"):
+            return set()
+        return {s.strip() for s in str(val).split(";") if s.strip()}
+
+    def _check_column(self, api_relation_key: str, csv_col: str) -> list[str]:
+        failures = []
+        for _, row in self.attrs.iterrows():
+            type_name = row["TypeName"].lower()
+            data = _load(f"{BASE_URL}/type/{type_name}")
+            if not data:
+                continue
+            api_set = {t["name"].title()
+                       for t in data["damage_relations"].get(api_relation_key, [])}
+            csv_set = self._parse_cell(row[csv_col])
+            if csv_set != api_set:
+                failures.append(
+                    f"  {row['TypeName']} [{csv_col}]: "
+                    f"CSV={sorted(csv_set)} API={sorted(api_set)}")
+        return failures
+
+    def test_06_strong_against_matches_api(self):
+        """StrongAgainst ↔ double_damage_to."""
+        fails = self._check_column("double_damage_to", "StrongAgainst")
+        self.assertFalse(fails,
+            f"{len(fails)} mismatch(es):\n" + "\n".join(fails))
+
+    def test_07_weak_against_matches_api(self):
+        """WeakAgainst ↔ double_damage_from."""
+        fails = self._check_column("double_damage_from", "WeakAgainst")
+        self.assertFalse(fails,
+            f"{len(fails)} mismatch(es):\n" + "\n".join(fails))
+
+    def test_08_resistant_to_matches_api(self):
+        """ResistantTo ↔ half_damage_from."""
+        fails = self._check_column("half_damage_from", "ResistantTo")
+        self.assertFalse(fails,
+            f"{len(fails)} mismatch(es):\n" + "\n".join(fails))
+
+    def test_09_immune_from_matches_api(self):
+        """ImmuneFrom ↔ no_damage_from."""
+        fails = self._check_column("no_damage_from", "ImmuneFrom")
+        self.assertFalse(fails,
+            f"{len(fails)} mismatch(es):\n" + "\n".join(fails))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Entry point
+# ═══════════════════════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2, tb_locals=False)

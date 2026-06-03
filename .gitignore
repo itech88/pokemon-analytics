@@ -1,0 +1,34 @@
+# API response cache — large, regenerable
+.api_cache/
+
+# Built database — rebuilt from CSVs via build_db.py
+pokemon.duckdb
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+
+# Secrets / local overrides
+.env
+*.local
+
+# Claude Code local settings (machine-specific)
+.claude/
