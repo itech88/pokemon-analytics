@@ -505,27 +505,86 @@ class TestLocations(unittest.TestCase):
 
     def test_09_encounter_counts_match_api(self):
         """
-        For a sample of Pokemon, CSV encounter area count must match API.
-        Checks 20 Pokemon across all generations.
+        For a sample of genuinely wild Pokemon, CSV encounter area count must match API.
+        Gift-only starters (#1, #4, #7, #152) are excluded — their 0-row status is
+        validated by test_10 instead.
         """
-        SAMPLE_IDS = [1, 4, 7, 16, 25, 41, 63, 74, 129, 133,
-                      152, 179, 204, 261, 396, 431, 506, 529, 708, 840]
+        from fetch_pokemon_data import WILD_METHODS
+
+        # Removed gift-only starters (1, 4, 7, 152) — they have no wild encounters
+        SAMPLE_IDS = [16, 25, 41, 63, 74, 129, 133,
+                      179, 204, 261, 396, 431, 506, 529, 708, 840]
         failures = []
         for sid in SAMPLE_IDS:
             api_enc_url = f"{BASE_URL}/pokemon/{sid}/encounters"
             api_encs = _load(api_enc_url)
             if api_encs is None:
                 continue
-            api_count = len(api_encs)
+            # Filter API side to wild methods — same filter as fetch_pokemon_data.py
+            api_wild = [
+                enc for enc in api_encs
+                if any(
+                    ed.get("method", {}).get("name") in WILD_METHODS
+                    for vd in enc.get("version_details", [])
+                    for ed in vd.get("encounter_details", [])
+                )
+            ]
+            api_count = len(api_wild)
             csv_count = int((self.df["Number"] == sid).sum())
-            # API may have multiple versions per area; CSV deduplicates by area name.
             # We only check directionality: both zero OR both non-zero.
             if (api_count == 0) != (csv_count == 0):
                 failures.append(
-                    f"  #{sid} — API has {api_count} encounter areas, "
-                    f"CSV has {csv_count} rows")
+                    f"  #{sid} — wild API areas: {api_count}, CSV rows: {csv_count}")
         self.assertFalse(failures,
-            f"Encounter count mismatch(es):\n" + "\n".join(failures))
+            "Encounter count mismatch(es):\n" + "\n".join(failures))
+
+    def test_10_gift_and_evolved_starter_not_in_locations(self):
+        """
+        Gift-only base starters and their fully-evolved forms must have zero location rows.
+        Note: intermediate forms (Ivysaur, Charmeleon, Wartortle) CAN appear in Gen 6
+        Friend Safari and are correctly included — only the base/final forms are excluded.
+
+        This is a direct regression test for the Charizard bug (overworld-flying-special
+        encounters were incorrectly written as 25 Kanto wild locations at 100% rate).
+        """
+        # Base starters: gift-only in all main-series games, never wild
+        # Final evolutions: not obtainable in the wild (gift or evolve only)
+        SHOULD_HAVE_NO_LOCATIONS = {
+            1: "Bulbasaur",  3: "Venusaur",
+            4: "Charmander", 6: "Charizard",
+            7: "Squirtle",   9: "Blastoise",
+        }
+        failures = []
+        for num, name in SHOULD_HAVE_NO_LOCATIONS.items():
+            rows = int((self.df["Number"] == num).sum())
+            if rows > 0:
+                sample = self.df[self.df["Number"] == num].head(3).to_string(index=False)
+                failures.append(f"  {name} (#{num}): {rows} rows — first 3:\n{sample}")
+        self.assertFalse(failures,
+            "Gift/evolved-starter Pokemon found in wild locations "
+            "(should be 0 rows — regression for the Charizard overworld-flying-special bug):\n"
+            + "\n".join(failures))
+
+    def test_11_non_standard_wild_methods_included(self):
+        """
+        Pokémon whose wild encounters use non-walk methods (cave-spots, horde, honey-tree,
+        sos-encounter) must still appear in the CSV — guards against over-filtering.
+        Drilbur (#529) is the canonical cave-spots case; Magikarp (#129) covers fishing.
+        """
+        NON_STANDARD_WILD = {
+            529: "Drilbur (cave-spots)",
+            129: "Magikarp (fishing)",
+            214: "Heracross (headbutt)",
+        }
+        failures = []
+        for num, desc in NON_STANDARD_WILD.items():
+            rows = int((self.df["Number"] == num).sum())
+            if rows == 0:
+                failures.append(f"  #{num} {desc}: 0 rows — expected wild encounter data")
+        self.assertFalse(failures,
+            "Non-standard wild encounter Pokemon missing from Locations "
+            "(WILD_METHODS may be over-filtering):\n"
+            + "\n".join(failures))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

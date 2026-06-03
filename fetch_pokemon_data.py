@@ -54,6 +54,43 @@ ALL_TYPES = [
     "rock", "ghost", "dragon", "dark", "steel", "fairy",
 ]
 
+# Encounter methods that represent genuine wild Pokémon catchable through normal gameplay.
+# Excludes: gift, gift-egg, island-scan, overworld-flying-special, overworld-special,
+# snag/snag-rematch (Colosseum), npc-trade, and item-triggered scripted encounters
+# (pokeflute, devon-scope, squirt-bottle, wailmer-pail).
+# JSON path: version_details[n].encounter_details[n].method.name
+WILD_METHODS = {
+    # Standard grass / overworld
+    "walk", "grass", "overworld", "dark-grass",
+    # Gen 5 & 6 shaking / rippling spots
+    "grass-spots", "cave-spots", "surf-spots",
+    "super-rod-spots", "bubbling-spots", "bridge-spots",
+    "sos-from-bubbling-spot",
+    # Water / fishing
+    "surf", "old-rod", "good-rod", "super-rod",
+    "overworld-water", "feebas-tile-fishing", "seaweed",
+    # Let's Go flying overworld (catchable birds/Pokémon in sky — NOT overworld-flying-special)
+    "overworld-flying",
+    # Cave & rock
+    "cave", "rock-smash",
+    "headbutt", "headbutt-dark", "headbutt-normal",
+    "headbutt-high", "headbutt-low",
+    # Gen 5
+    "horde", "hidden-grotto",
+    # Gen 4
+    "honey-tree", "pokeradar", "pokeradar-chain",
+    # Gen 6 biomes
+    "yellow-flowers", "red-flowers", "purple-flowers", "rough-terrain",
+    "roaming-grass", "roaming-water",
+    # Gen 7
+    "sos-encounter",
+    # Gen 8
+    "run-ahead", "berry-piles", "shaking-trees", "slots",
+    "electric-terrain", "grass-terrain", "misty-terrain", "rocky-terrain",
+    # Misc single-appearance wild (legendary spots, etc.)
+    "only-one",
+}
+
 # Names where the hyphen is part of the base name, not a form separator
 HYPHENATED_BASE_NAMES = {
     "nidoran-f", "nidoran-m", "ho-oh", "porygon-z", "type-null",
@@ -263,6 +300,18 @@ async def _process_one(
     enc_url  = poke.get("location_area_encounters")
     enc_raw  = (await fetch(session, enc_url, sem)) if enc_url else []
     enc_raw  = enc_raw or []
+
+    # Keep only entries where at least one encounter detail uses a genuine wild method.
+    # This removes gift, island-scan, overworld-flying-special, and other non-wild types
+    # that PokéAPI includes but that don't represent freely catchable wild Pokémon.
+    enc_raw = [
+        enc for enc in enc_raw
+        if any(
+            ed.get("method", {}).get("name") in WILD_METHODS
+            for vd in enc.get("version_details", [])
+            for ed in vd.get("encounter_details", [])
+        )
+    ]
 
     encounters = []
     for enc in enc_raw:
