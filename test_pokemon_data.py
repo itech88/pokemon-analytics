@@ -771,6 +771,287 @@ class TestTypesAttributes(unittest.TestCase):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Evolution chains  (Idea 3 — evolution_chains.csv + recursive evolution_paths view)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# National-dex ceiling used by the extractor's guard. Anything above this (regional
+# variant species ≥ 10000, future DLC) must never appear in the edge table.
+MAX_SPECIES_ID = 1025
+
+# Known branching families — the whole point of the feature. species_id → set of
+# every distinct target it can evolve into.
+KNOWN_BRANCHES = {
+    133: {134, 135, 136, 196, 197, 470, 471, 700},  # Eevee → 8 eeveelutions
+    236: {106, 107, 237},                            # Tyrogue → Hitmonlee/chan/top
+    265: {266, 268},                                 # Wurmple → Silcoon / Cascoon
+}
+
+# Known linear edges with their trigger facts: (parent, child) → (trigger, min_level)
+KNOWN_LINEAR_EDGES = {
+    (1, 2):   ("level-up", 16),   # Bulbasaur → Ivysaur
+    (2, 3):   ("level-up", 32),   # Ivysaur → Venusaur
+    (4, 5):   ("level-up", 16),   # Charmander → Charmeleon
+    (5, 6):   ("level-up", 36),   # Charmeleon → Charizard
+    (172, 25): ("level-up", None),  # Pichu → Pikachu (cross-generation baby form)
+}
+
+# Pokémon that must have ZERO outgoing edges (they do not evolve).
+NON_EVOLVERS = {115, 150, 132, 143}  # Kangaskhan, Mewtwo, Ditto, Snorlax
+
+
+class TestEvolutionChains(unittest.TestCase):
+    """Validates evolution_chains.csv structure, guards, and known facts."""
+
+    REQUIRED_COLS = [
+        "species_id", "evolves_into_id", "trigger", "min_level", "min_happiness",
+        "trigger_item", "time_of_day", "location", "held_item", "known_move", "chain_id",
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.df = pd.read_csv(DATA_DIR / "evolution_chains.csv")
+        cls.pokemon = pd.read_csv(DATA_DIR / "pokemon_data.csv")
+        cls.valid_numbers = set(cls.pokemon["Number"].unique())
+
+    # ── Structure & non-emptiness (guards silent non-delivery) ─────────────────
+
+    def test_01_required_columns_present(self):
+        missing = set(self.REQUIRED_COLS) - set(self.df.columns)
+        self.assertFalse(missing, f"Missing columns: {missing}")
+
+    def test_02_not_empty(self):
+        # A blank/partial CSV would silently make every Evolution tab say
+        # "does not evolve". Lock in a realistic floor.
+        self.assertGreaterEqual(len(self.df), 400,
+            f"Expected ≥400 evolution edges, got {len(self.df)} — CSV looks partial")
+        self.assertGreaterEqual(self.df["chain_id"].nunique(), 300,
+            "Expected ≥300 distinct chains — chain coverage looks partial")
+
+    def test_03_no_nulls_in_key_fields(self):
+        for col in ["species_id", "evolves_into_id", "trigger", "chain_id"]:
+            n = int(self.df[col].isna().sum())
+            self.assertEqual(n, 0, f"'{col}' has {n} null(s)")
+
+    def test_04_ids_are_positive_integers(self):
+        for col in ["species_id", "evolves_into_id", "chain_id"]:
+            bad = self.df[(self.df[col] < 1) | (self.df[col] != self.df[col].astype(int))]
+            self.assertEqual(len(bad), 0, f"'{col}' has non-positive/non-integer values")
+
+    # ── Guards (the IDEAS.md "Risks" list) ─────────────────────────────────────
+
+    def test_05_no_species_id_above_max(self):
+        # Mega/Gmax/regional/DLC must be excluded — the kids app keys on Number ≤ 1025.
+        over = self.df[(self.df["species_id"] > MAX_SPECIES_ID)
+                       | (self.df["evolves_into_id"] > MAX_SPECIES_ID)]
+        self.assertEqual(len(over), 0,
+            f"{len(over)} edge(s) reference species id > {MAX_SPECIES_ID}:\n"
+            f"{over[['species_id','evolves_into_id']].head().to_string()}")
+
+    def test_06_referential_integrity(self):
+        # Every id must resolve to a real Pokémon so sprites/names never 404.
+        ids = set(self.df["species_id"]) | set(self.df["evolves_into_id"])
+        orphans = sorted(ids - self.valid_numbers)
+        self.assertEqual(orphans, [],
+            f"{len(orphans)} evolution id(s) not in pokemon_data.csv: {orphans[:20]}")
+
+    def test_07_no_self_loops(self):
+        # A self-edge would make the recursive evolution_paths view loop forever.
+        loops = self.df[self.df["species_id"] == self.df["evolves_into_id"]]
+        self.assertEqual(len(loops), 0, f"{len(loops)} self-loop edge(s) found")
+
+    def test_08_no_duplicate_edges(self):
+        dups = self.df.duplicated(subset=["species_id", "evolves_into_id", "chain_id"]).sum()
+        self.assertEqual(int(dups), 0, f"{dups} duplicate edge(s) found")
+
+    def test_09_trigger_values_in_range(self):
+        lvl = self.df["min_level"].dropna()
+        self.assertTrue(lvl.between(1, 100).all(), "min_level out of 1..100 range")
+        hap = self.df["min_happiness"].dropna()
+        self.assertTrue(hap.between(0, 255).all(), "min_happiness out of 0..255 range")
+
+    # ── Known facts (guards wrong-numbers) ─────────────────────────────────────
+
+    def test_10_known_branching_families(self):
+        for parent, expected in KNOWN_BRANCHES.items():
+            got = set(self.df[self.df["species_id"] == parent]["evolves_into_id"])
+            self.assertEqual(got, expected,
+                f"Species {parent} should evolve into {sorted(expected)}, got {sorted(got)}")
+
+    def test_11_known_linear_edges_and_levels(self):
+        for (parent, child), (trigger, level) in KNOWN_LINEAR_EDGES.items():
+            row = self.df[(self.df["species_id"] == parent)
+                          & (self.df["evolves_into_id"] == child)]
+            self.assertEqual(len(row), 1,
+                f"Expected exactly one {parent}→{child} edge, got {len(row)}")
+            self.assertEqual(row.iloc[0]["trigger"], trigger,
+                f"{parent}→{child} trigger should be '{trigger}'")
+            if level is not None:
+                self.assertEqual(int(row.iloc[0]["min_level"]), level,
+                    f"{parent}→{child} should be Lv {level}")
+
+    def test_12_non_evolvers_have_no_edges(self):
+        for num in NON_EVOLVERS:
+            n = len(self.df[self.df["species_id"] == num])
+            self.assertEqual(n, 0,
+                f"Species {num} does not evolve but has {n} outgoing edge(s)")
+
+    def test_13_condition_triggers_captured(self):
+        # Eevee's branches each rely on a different trigger — verify they survived parsing.
+        def edge(p, c):
+            r = self.df[(self.df["species_id"] == p) & (self.df["evolves_into_id"] == c)]
+            self.assertEqual(len(r), 1, f"missing edge {p}->{c}")
+            return r.iloc[0]
+
+        self.assertEqual(edge(133, 134)["trigger_item"], "water-stone",
+            "Vaporeon should evolve via Water Stone")
+        self.assertEqual(edge(133, 135)["trigger_item"], "thunder-stone",
+            "Jolteon should evolve via Thunder Stone")
+        espeon = edge(133, 196)
+        self.assertTrue(pd.notna(espeon["min_happiness"]), "Espeon needs happiness")
+        self.assertEqual(espeon["time_of_day"], "day", "Espeon evolves by day")
+        self.assertEqual(edge(133, 197)["time_of_day"], "night", "Umbreon evolves by night")
+        self.assertEqual(edge(79, 80)["trigger"], "level-up")  # Slowpoke → Slowbro
+        self.assertEqual(edge(79, 199)["held_item"], "kings-rock",  # Slowpoke → Slowking
+            "Slowking should require holding the King's Rock")
+
+    # ── Parser ↔ committed-CSV consistency (guards silent drift) ───────────────
+
+    def test_14_csv_matches_extractor_on_cache(self):
+        """Re-derive the edges from the cached chain JSON and confirm the committed
+        CSV is exactly what the current extractor produces — no stale/hand-edited data."""
+        import extract_evolution_edges as ev
+
+        chain_files = list(CACHE_DIR.glob("evolution-chain__*.json"))
+        if not chain_files:
+            self.skipTest("no evolution-chain__*.json in cache")
+
+        derived = set()
+        for cf in chain_files:
+            for r in ev.process(cf):
+                derived.add((r["species_id"], r["evolves_into_id"], r["chain_id"]))
+
+        committed = set(
+            zip(self.df["species_id"], self.df["evolves_into_id"], self.df["chain_id"])
+        )
+        only_csv = committed - derived
+        only_code = derived - committed
+        self.assertEqual(only_csv, set(),
+            f"{len(only_csv)} edge(s) in CSV but not produced by extractor (stale CSV): "
+            f"{sorted(only_csv)[:10]}")
+        self.assertEqual(only_code, set(),
+            f"{len(only_code)} edge(s) produced by extractor but missing from CSV: "
+            f"{sorted(only_code)[:10]}")
+
+
+class TestEvolutionExtractor(unittest.TestCase):
+    """Unit tests for the extract_evolution_edges parser on synthetic chains."""
+
+    @classmethod
+    def setUpClass(cls):
+        import extract_evolution_edges as ev
+        cls.ev = ev
+
+    def _node(self, sid, evolves_to=None, details=None):
+        return {
+            "species": {"name": f"mon{sid}", "url": f"{BASE_URL}/pokemon-species/{sid}/"},
+            "evolves_to": evolves_to or [],
+            "evolution_details": details or [],
+        }
+
+    def test_species_id_parsed_from_url(self):
+        self.assertEqual(self.ev._species_id(self._node(133)), 133)
+        self.assertIsNone(self.ev._species_id({"species": {"url": ""}}))
+
+    def test_walk_flattens_branches(self):
+        # Root with two children, one of which evolves again (depth 2).
+        chain = self._node(265, evolves_to=[
+            self._node(266, details=[{"trigger": {"name": "level-up"}, "min_level": 7}],
+                       evolves_to=[self._node(267, details=[{"trigger": {"name": "level-up"}, "min_level": 10}])]),
+            self._node(268, details=[{"trigger": {"name": "level-up"}, "min_level": 7}]),
+        ])
+        rows = []
+        self.ev._walk(chain, chain_id=999, rows=rows)
+        edges = {(r["species_id"], r["evolves_into_id"]) for r in rows}
+        self.assertEqual(edges, {(265, 266), (265, 268), (266, 267)})
+        self.assertTrue(all(r["chain_id"] == 999 for r in rows))
+
+    def test_walk_extracts_trigger_fields(self):
+        chain = self._node(133, evolves_to=[
+            self._node(134, details=[{
+                "trigger": {"name": "use-item"},
+                "item": {"name": "water-stone"},
+                "min_level": None, "min_happiness": None,
+                "time_of_day": "", "location": None,
+                "held_item": None, "known_move": None,
+            }]),
+        ])
+        rows = []
+        self.ev._walk(chain, chain_id=67, rows=rows)
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["trigger"], "use-item")
+        self.assertEqual(r["trigger_item"], "water-stone")
+        self.assertEqual(r["species_id"], 133)
+        self.assertEqual(r["evolves_into_id"], 134)
+
+    def test_walk_skips_out_of_range_species(self):
+        # A regional-variant target (id ≥ 10000) must be dropped by the guard.
+        chain = self._node(79, evolves_to=[
+            self._node(10071, details=[{"trigger": {"name": "trade"}}]),  # Galarian form id
+        ])
+        rows = []
+        self.ev._walk(chain, chain_id=1, rows=rows)
+        self.assertEqual(rows, [], "out-of-range evolution target should be skipped")
+
+    def test_walk_skips_edges_without_trigger(self):
+        # Phione "evolves_to" Manaphy with empty evolution_details — it's a breeding
+        # link, not an evolution, and must NOT become an edge.
+        chain = self._node(489, evolves_to=[self._node(490, details=[])])
+        rows = []
+        self.ev._walk(chain, chain_id=250, rows=rows)
+        self.assertEqual(rows, [], "a child with no evolution_details must be skipped")
+
+
+class TestEvolutionView(unittest.TestCase):
+    """Validates the recursive evolution_paths view built by build_db.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        from build_db import build
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.con = build(Path(cls.tmpdir) / "test.duckdb")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+
+    def test_01_view_exists_and_not_empty(self):
+        n = self.con.execute("SELECT COUNT(*) FROM evolution_paths").fetchone()[0]
+        self.assertGreater(n, 0, "evolution_paths view is empty")
+
+    def test_02_recursion_terminates_with_sane_depth(self):
+        # Deepest real chains are 3 stages (depth 2). A larger depth means the
+        # recursive CTE is walking a cycle — i.e. bad edge data slipped through.
+        max_depth = self.con.execute("SELECT MAX(depth) FROM evolution_paths").fetchone()[0]
+        self.assertLessEqual(max_depth, 3,
+            f"evolution_paths max depth {max_depth} is too deep — possible cycle")
+
+    def test_03_eevee_chain_walk_is_correct(self):
+        cid = self.con.execute(
+            "SELECT chain_id FROM raw_evolution WHERE species_id = 133 LIMIT 1"
+        ).fetchone()[0]
+        rows = self.con.execute(
+            "SELECT root_id, node_id, depth FROM evolution_paths WHERE chain_id = ?",
+            [cid],
+        ).fetchall()
+        nodes = {r[1] for r in rows}
+        self.assertEqual(len(rows), 9, "Eevee chain should be 1 root + 8 branches = 9 rows")
+        self.assertEqual(nodes, {133} | KNOWN_BRANCHES[133])
+        self.assertTrue(all(r[0] == 133 for r in rows), "every row's root_id should be Eevee")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Entry point
 # ═══════════════════════════════════════════════════════════════════════════════
 

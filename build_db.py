@@ -21,6 +21,7 @@ CSV = {
     "type_attrs":   str(DATA_DIR / "Types_Attributes.csv"),
     "type_eff":     str(DATA_DIR / "Type_effectiveness.csv"),
     "pokedex":      str(DATA_DIR / "pokedex_data.csv"),
+    "evolution":    str(DATA_DIR / "evolution_chains.csv"),
 }
 
 def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
@@ -36,6 +37,7 @@ def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
     con.execute("DROP TABLE IF EXISTS raw_type_attrs CASCADE")
     con.execute("DROP TABLE IF EXISTS raw_type_eff  CASCADE")
     con.execute("DROP TABLE IF EXISTS raw_pokedex   CASCADE")
+    con.execute("DROP TABLE IF EXISTS raw_evolution CASCADE")
 
     con.execute(f"""
         CREATE TABLE raw_pokemon AS
@@ -60,6 +62,10 @@ def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
     con.execute(f"""
         CREATE TABLE raw_pokedex AS
         SELECT * FROM read_csv_auto('{CSV["pokedex"]}', header=true)
+    """)
+    con.execute(f"""
+        CREATE TABLE raw_evolution AS
+        SELECT * FROM read_csv_auto('{CSV["evolution"]}', header=true)
     """)
 
     # ── Semantic layer views ──────────────────────────────────────────────────
@@ -317,6 +323,40 @@ def build(db_path: Path = DB_PATH) -> duckdb.DuckDBPyConnection:
         FROM pokemon_base
         GROUP BY Type1, Type2
         ORDER BY Count DESC
+    """)
+
+    # VIEW: evolution_paths
+    # Recursive walk from each chain root (a species that never appears as an
+    # evolves_into_id) down to every descendant, recording depth and a readable
+    # path string. Validates the recursive CTE on branching chains (Eevee, depth 2).
+    con.execute("DROP VIEW IF EXISTS evolution_paths")
+    con.execute("""
+        CREATE VIEW evolution_paths AS
+        WITH RECURSIVE walk AS (
+            -- Anchor: each distinct chain root (a species never reached by evolution)
+            SELECT DISTINCT
+                e.species_id AS root_id,
+                e.species_id AS node_id,
+                0            AS depth,
+                CAST(e.species_id AS VARCHAR) AS path_string,
+                e.chain_id
+            FROM raw_evolution e
+            WHERE NOT EXISTS (
+                SELECT 1 FROM raw_evolution p
+                WHERE p.evolves_into_id = e.species_id
+            )
+            UNION ALL
+            -- Step from the current node to each of its evolutions
+            SELECT
+                w.root_id,
+                e.evolves_into_id AS node_id,
+                w.depth + 1,
+                w.path_string || '→' || e.evolves_into_id,
+                e.chain_id
+            FROM walk w
+            JOIN raw_evolution e ON e.species_id = w.node_id
+        )
+        SELECT * FROM walk
     """)
 
     con.execute("CHECKPOINT")

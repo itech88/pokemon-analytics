@@ -382,6 +382,43 @@ async def _fetch_types(session: aiohttp.ClientSession, sem: asyncio.Semaphore):
     return summary_rows, effectiveness_rows
 
 
+# ── Evolution chains ──────────────────────────────────────────────────────────
+
+async def fetch_evolution_chains(
+    session: aiohttp.ClientSession, sem: asyncio.Semaphore
+) -> int:
+    """Fetch every unique evolution-chain endpoint referenced by the cached
+    species files. The chain URLs are already present in pokemon-species__*.json
+    (field: evolution_chain.url), so no discovery fetch is needed — we just read
+    the cache, collect the unique set, and fetch each chain (cached on disk so
+    re-runs are instant). Returns the number of chains fetched."""
+    chain_urls: set[str] = set()
+    for sp_path in CACHE_DIR.glob("pokemon-species__*.json"):
+        raw = sp_path.read_text()
+        if raw == "null":
+            continue
+        try:
+            species = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        url = (species.get("evolution_chain") or {}).get("url")
+        if url:
+            chain_urls.add(url)
+
+    log.info("Found %d unique evolution chains to fetch…", len(chain_urls))
+    tasks = [fetch(session, url, sem) for url in chain_urls]
+    fetched = 0
+    for coro in tqdm(
+        asyncio.as_completed(tasks),
+        total=len(tasks),
+        desc="Evo chains",
+        unit="chain",
+    ):
+        if await coro:
+            fetched += 1
+    return fetched
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 async def main():
@@ -421,7 +458,14 @@ async def main():
         log.info("Fetching type effectiveness…")
         type_summary, type_effectiveness = await _fetch_types(session, sem)
 
-    # 4. Write CSVs
+        # 4. Evolution chains — cached to .api_cache/evolution-chain__*.json.
+        # The flattening into evolution_chains.csv is done by the separate
+        # zero-network script extract_evolution_edges.py.
+        log.info("Fetching evolution chains…")
+        n_chains = await fetch_evolution_chains(session, sem)
+        log.info("Evolution chains cached    → %d chains", n_chains)
+
+    # 5. Write CSVs
     log.info("Writing CSVs…")
 
     POKEMON_COLS = [
